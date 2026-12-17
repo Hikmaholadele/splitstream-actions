@@ -310,6 +310,7 @@ The action is the **producer** of this format; [splitstream-sdk-cli] consumes it
 
 ```json
 {
+  "version": 1,
   "cycleId": 4,
   "generatedAt": "2026-09-10T00:00:00Z",
   "poolAmount": "5000000000",
@@ -324,7 +325,17 @@ The action is the **producer** of this format; [splitstream-sdk-cli] consumes it
 
 All amounts are decimal strings (stroops). `totalIssuesClosed` is the sum of
 `entries[].issuesClosed` — the payout denominator. `dustRemainder` is always
-present — even when it is `"0"`.
+present — even when it is `"0"`. `version` is the manifest format version
+(currently `1`); new manifests always include it, and consumers must reject
+missing or unsupported versions. Manifests written before this field existed
+are still read as legacy v1 by cycle-window discovery. See the
+[manifest reference](docs/manifest-reference.md#format-version).
+
+Run `npm run verify:manifest` to validate committed
+`manifests/cycle-<id>.json` files and re-derive their Merkle roots. A successful
+check prints `OK` and exits `0`; a missing, malformed, unversioned/unsupported,
+or mismatched manifest prints `FAIL` and exits non-zero. Pass a cycle id (for
+example `npm run verify:manifest -- 4`) or a manifest path to check one file.
 
 ## Merkle leaf format
 
@@ -388,6 +399,7 @@ npm run check      # typecheck + unit tests + ncc build
 npm test           # unit tests only
 npm run test:integration  # gated testnet suite (skips unless gates are set)
 npm run typecheck
+npm run verify:manifest  # verify manifests/cycle-<id>.json roots
 npm run build      # ncc bundle -> dist/ (action runtime uses dist/index.js)
 
 # Soroban contract (Rust)

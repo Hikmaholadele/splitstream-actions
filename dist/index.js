@@ -104008,7 +104008,117 @@ function countIssuesByContributor(contributions, registry) {
     return { countsByGithub, unregistered };
 }
 
+// EXTERNAL MODULE: external "node:crypto"
+var external_node_crypto_ = __nccwpck_require__(7598);
+// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/sc-val.js + 4 modules
+var sc_val = __nccwpck_require__(8497);
+// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/int128-parts.js
+var int128_parts = __nccwpck_require__(7013);
+// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/index.js
+var xdr = __nccwpck_require__(8940);
+// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/public-key.js + 1 modules
+var public_key = __nccwpck_require__(2959);
+// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/sc-address.js + 1 modules
+var sc_address = __nccwpck_require__(3309);
+;// CONCATENATED MODULE: ./src/merkle.ts
+
+
+/**
+ * Merkle generation — must match splitstream-core's `merkle::leaf_hash` exactly.
+ *
+ * A leaf is
+ *
+ *   sha256( xdr_encode(ScVal(Address(stellar_pubkey))) || xdr_encode(ScVal(i128(amount))) )
+ *
+ * where both halves are the full ScVal XDR produced by soroban-sdk's `ToXdr`
+ * trait (verified against the Rust SDK source: ToXdr serializes "to XDR in its
+ * ScVal form", i.e. with the ScVal union discriminant):
+ *
+ *   - Address:   u32(SCV_ADDRESS=18) || u32(SC_ADDRESS_TYPE_ACCOUNT=0) || 32-byte ed25519
+ *   - i128:      u32(SCV_I128=10) || int64 hi || uint64 lo   (two's complement, 128-bit)
+ *
+ * We do NOT use any Merkle library's default leaf hashing (e.g.
+ * merkletreejs's double-sha256 of raw buffers) — the leaf bytes are produced
+ * here, from the contract's exact XDR layout, and pinned by the cross-language
+ * golden fixture in test/fixtures/merkle.golden.json.
+ *
+ * Tree construction: sorted-pair Merkle tree. At each level, children are
+ * paired left-to-right and concatenated in ascending byte order before
+ * hashing; an odd node is promoted to the next level unchanged. This must match
+ * the verification algorithm in the contract's merkle.rs.
+ */
+class merkle_MerkleError extends Error {
+    constructor(message, options) {
+        super(message, options);
+        this.name = 'MerkleError';
+    }
+}
+const I128_MIN = -(2n ** 127n);
+const I128_MAX = 2n ** 127n - 1n;
+/** ScVal encoding of a signed 128-bit amount (stroops), byte-identical to soroban-sdk's `i128.to_xdr()`. */
+function scvI128(amount) {
+    if (amount < I128_MIN || amount > I128_MAX) {
+        throw new merkle_MerkleError(`amount out of i128 range: ${amount}`);
+    }
+    const hi = BigInt.asIntN(64, amount >> 64n);
+    const lo = amount & 0xffffffffffffffffn;
+    return sc_val/* ScVal */.wq.scvI128(new int128_parts/* Int128Parts */.p({ hi: xdr/* Int64 */.CGN(hi), lo: xdr/* Uint64 */.Rf3(lo) }));
+}
+/** ScVal encoding of an ed25519 address, byte-identical to soroban-sdk's `Address.to_xdr()`. */
+function addressScVal(stellarPubkey) {
+    if (!strkey/* StrKey */.L8.isValidEd25519PublicKey(stellarPubkey)) {
+        throw new merkle_MerkleError(`invalid stellar public key: '${stellarPubkey}'`);
+    }
+    const pkBytes = strkey/* StrKey */.L8.decodeEd25519PublicKey(stellarPubkey);
+    const publicKey = public_key/* PublicKey */.J.publicKeyTypeEd25519(pkBytes);
+    const scAddress = sc_address/* ScAddress */.lu.scAddressTypeAccount(publicKey);
+    return sc_val/* ScVal */.wq.scvAddress(scAddress);
+}
+/** The 64-byte pre-image (Address XDR || i128 XDR) hashed into a leaf. */
+function leafPayload(stellarPubkey, amount) {
+    return Buffer.concat([addressScVal(stellarPubkey).toXDR(), scvI128(amount).toXDR()]);
+}
+/** sha256 of the leaf pre-image — the value compared against splitstream-core's `merkle::leaf_hash`. */
+function leafHash(stellarPubkey, amount) {
+    return (0,external_node_crypto_.createHash)('sha256').update(leafPayload(stellarPubkey, amount)).digest();
+}
+function hashSortedPair(a, b) {
+    const [lo, hi] = Buffer.compare(a, b) <= 0 ? [a, b] : [b, a];
+    return (0,external_node_crypto_.createHash)('sha256').update(Buffer.concat([lo, hi])).digest();
+}
+/**
+ * Builds the sorted-pair Merkle tree over the payout leaves.
+ *
+ * Leaf order is deterministic: ascending stellar pubkey bytes. The manifest
+ * entries may be in any order; the tree pins the order itself, so the root is
+ * reproducible from the manifest alone.
+ */
+function merkle_buildMerkleRoot(entries) {
+    if (entries.length === 0) {
+        throw new merkle_MerkleError('cannot build a Merkle tree from zero leaves');
+    }
+    const sorted = [...entries].sort((a, b) => {
+        const aKey = Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(a.stellar));
+        const bKey = Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(b.stellar));
+        return Buffer.compare(aKey, bKey);
+    });
+    let level = sorted.map((entry) => leafHash(entry.stellar, entry.amount));
+    const levels = [level];
+    while (level.length > 1) {
+        const next = [];
+        for (let i = 0; i < level.length; i += 2) {
+            const left = level[i];
+            const right = level[i + 1];
+            next.push(right === undefined ? left : hashSortedPair(left, right));
+        }
+        level = next;
+        levels.push(level);
+    }
+    return { root: level[0], leaves: levels[0], levels };
+}
+
 ;// CONCATENATED MODULE: ./src/manifest.ts
+
 
 
 
@@ -104032,6 +104142,13 @@ class ManifestError extends Error {
         this.name = 'ManifestError';
     }
 }
+/**
+ * Manifest format version. Version 1 is the initial versioned distribution
+ * manifest format. Bump this integer when the manifest JSON shape or the
+ * meaning of any field changes in a way consumers must distinguish. New
+ * manifests written by buildManifest() always carry this version.
+ */
+const MANIFEST_FORMAT_VERSION = 1;
 function computePayouts(issuesByGithub, registry, poolAmount) {
     if (poolAmount <= 0n) {
         throw new ManifestError(`cycle_pool_amount must be a positive integer (stroops), got ${poolAmount}`);
@@ -104116,6 +104233,16 @@ function readLastManifestWindow(manifestDir) {
             cause: err,
         });
     }
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new ManifestError(`committed manifest '${path}' must be a JSON object`);
+    }
+    // Legacy manifests predate the version field. Keep the cycle-window audit
+    // trail readable for them, but never silently accept an unsupported version.
+    const version = parsed.version;
+    if (version !== undefined && version !== MANIFEST_FORMAT_VERSION) {
+        throw new ManifestError(`committed manifest '${path}' has unsupported version ${JSON.stringify(version)}; ` +
+            `expected ${MANIFEST_FORMAT_VERSION}`);
+    }
     const cycleId = parsed.cycleId;
     if (cycleId !== lastCycleId) {
         throw new ManifestError(`committed manifest '${path}' has cycleId=${cycleId}; filename and content disagree`);
@@ -104126,8 +104253,132 @@ function readLastManifestWindow(manifestDir) {
     }
     return { cycleId: lastCycleId, generatedAt };
 }
+function manifestLabel(options) {
+    return options.source === undefined ? 'manifest' : `manifest '${options.source}'`;
+}
+function isRecord(value) {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+function isNonNegativeSafeInteger(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+function isDecimalString(value) {
+    return typeof value === 'string' && /^\d+$/.test(value);
+}
+/**
+ * Validates a parsed manifest and its format version.
+ *
+ * Strict callers (such as verify:manifest) must reject a missing or unsupported
+ * version. Cycle-window discovery may opt into `allowLegacyUnversioned` so
+ * older committed manifests without `version` remain readable as v1.
+ */
+function validateManifest(raw, options = {}) {
+    const label = manifestLabel(options);
+    const fail = (message) => {
+        throw new ManifestError(`${label}: ${message}`);
+    };
+    if (!isRecord(raw))
+        fail('must be a JSON object');
+    const obj = raw;
+    let version;
+    if (obj.version === undefined) {
+        if (!options.allowLegacyUnversioned) {
+            fail(`missing required version field (expected ${MANIFEST_FORMAT_VERSION})`);
+        }
+        version = MANIFEST_FORMAT_VERSION;
+    }
+    else if (typeof obj.version !== 'number' ||
+        !Number.isSafeInteger(obj.version) ||
+        obj.version !== MANIFEST_FORMAT_VERSION) {
+        fail(`unsupported version ${JSON.stringify(obj.version)}; expected ${MANIFEST_FORMAT_VERSION}`);
+        version = MANIFEST_FORMAT_VERSION; // unreachable; keeps strict TS control flow happy
+    }
+    else {
+        version = obj.version;
+    }
+    if (!isNonNegativeSafeInteger(obj.cycleId)) {
+        fail('cycleId must be a non-negative integer');
+    }
+    if (typeof obj.generatedAt !== 'string' || Number.isNaN(Date.parse(obj.generatedAt))) {
+        fail('generatedAt must be a valid ISO 8601 timestamp');
+    }
+    if (!isDecimalString(obj.poolAmount) || BigInt(obj.poolAmount) <= 0n) {
+        fail('poolAmount must be a positive decimal string (stroops)');
+    }
+    if (!isNonNegativeSafeInteger(obj.totalIssuesClosed) || obj.totalIssuesClosed === 0) {
+        fail('totalIssuesClosed must be a positive integer');
+    }
+    if (!Array.isArray(obj.entries) || obj.entries.length === 0) {
+        fail('entries must be a non-empty array');
+    }
+    if (!isDecimalString(obj.dustRemainder)) {
+        fail('dustRemainder must be a non-negative decimal string (stroops)');
+    }
+    if (typeof obj.merkleRoot !== 'string' || !/^[0-9a-fA-F]{64}$/.test(obj.merkleRoot)) {
+        fail('merkleRoot must be exactly 64 hex characters');
+    }
+    const entries = obj.entries.map((entry, index) => {
+        if (!isRecord(entry))
+            fail(`entries[${index}] must be an object`);
+        const item = entry;
+        if (typeof item.github !== 'string' || item.github.length === 0) {
+            fail(`entries[${index}].github must be a non-empty string`);
+        }
+        if (typeof item.stellar !== 'string' || item.stellar.length === 0) {
+            fail(`entries[${index}].stellar must be a non-empty string`);
+        }
+        if (!isNonNegativeSafeInteger(item.issuesClosed) ||
+            item.issuesClosed === 0) {
+            fail(`entries[${index}].issuesClosed must be a positive integer`);
+        }
+        if (!isDecimalString(item.amount)) {
+            fail(`entries[${index}].amount must be a non-negative decimal string (stroops)`);
+        }
+        return {
+            github: item.github,
+            stellar: item.stellar,
+            issuesClosed: item.issuesClosed,
+            amount: item.amount,
+        };
+    });
+    return {
+        version,
+        cycleId: obj.cycleId,
+        generatedAt: obj.generatedAt,
+        poolAmount: obj.poolAmount,
+        totalIssuesClosed: obj.totalIssuesClosed,
+        entries,
+        dustRemainder: obj.dustRemainder,
+        merkleRoot: obj.merkleRoot,
+    };
+}
+/**
+ * Validates a manifest and re-derives its Merkle root from the payout entries.
+ * Throws ManifestError when the manifest is malformed or the stored root does
+ * not match the re-derived root.
+ */
+function verifyManifest(raw, options = {}) {
+    const label = manifestLabel(options);
+    const manifest = validateManifest(raw, options);
+    let computedRoot;
+    try {
+        computedRoot = buildMerkleRoot(manifest.entries.map((entry) => ({ stellar: entry.stellar, amount: BigInt(entry.amount) }))).root.toString('hex');
+    }
+    catch (err) {
+        if (err instanceof MerkleError) {
+            throw new ManifestError(`${label}: cannot derive Merkle root: ${err.message}`, { cause: err });
+        }
+        throw err;
+    }
+    const storedRoot = manifest.merkleRoot.toLowerCase();
+    if (storedRoot !== computedRoot) {
+        throw new ManifestError(`${label}: merkleRoot mismatch: stored ${storedRoot}, re-derived ${computedRoot}`);
+    }
+    return { manifest, computedRoot };
+}
 function buildManifest(opts) {
     return {
+        version: MANIFEST_FORMAT_VERSION,
         cycleId: opts.cycleId,
         generatedAt: opts.generatedAt ?? new Date().toISOString(),
         poolAmount: opts.poolAmount,
@@ -104136,115 +104387,6 @@ function buildManifest(opts) {
         dustRemainder: opts.dustRemainder,
         merkleRoot: opts.merkleRoot,
     };
-}
-
-// EXTERNAL MODULE: external "node:crypto"
-var external_node_crypto_ = __nccwpck_require__(7598);
-// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/sc-val.js + 4 modules
-var sc_val = __nccwpck_require__(8497);
-// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/int128-parts.js
-var int128_parts = __nccwpck_require__(7013);
-// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/index.js
-var xdr = __nccwpck_require__(8940);
-// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/public-key.js + 1 modules
-var public_key = __nccwpck_require__(2959);
-// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/sc-address.js + 1 modules
-var sc_address = __nccwpck_require__(3309);
-;// CONCATENATED MODULE: ./src/merkle.ts
-
-
-/**
- * Merkle generation — must match splitstream-core's `merkle::leaf_hash` exactly.
- *
- * A leaf is
- *
- *   sha256( xdr_encode(ScVal(Address(stellar_pubkey))) || xdr_encode(ScVal(i128(amount))) )
- *
- * where both halves are the full ScVal XDR produced by soroban-sdk's `ToXdr`
- * trait (verified against the Rust SDK source: ToXdr serializes "to XDR in its
- * ScVal form", i.e. with the ScVal union discriminant):
- *
- *   - Address:   u32(SCV_ADDRESS=18) || u32(SC_ADDRESS_TYPE_ACCOUNT=0) || 32-byte ed25519
- *   - i128:      u32(SCV_I128=10) || int64 hi || uint64 lo   (two's complement, 128-bit)
- *
- * We do NOT use any Merkle library's default leaf hashing (e.g.
- * merkletreejs's double-sha256 of raw buffers) — the leaf bytes are produced
- * here, from the contract's exact XDR layout, and pinned by the cross-language
- * golden fixture in test/fixtures/merkle.golden.json.
- *
- * Tree construction: sorted-pair Merkle tree. At each level, children are
- * paired left-to-right and concatenated in ascending byte order before
- * hashing; an odd node is promoted to the next level unchanged. This must match
- * the verification algorithm in the contract's merkle.rs.
- */
-class MerkleError extends Error {
-    constructor(message, options) {
-        super(message, options);
-        this.name = 'MerkleError';
-    }
-}
-const I128_MIN = -(2n ** 127n);
-const I128_MAX = 2n ** 127n - 1n;
-/** ScVal encoding of a signed 128-bit amount (stroops), byte-identical to soroban-sdk's `i128.to_xdr()`. */
-function scvI128(amount) {
-    if (amount < I128_MIN || amount > I128_MAX) {
-        throw new MerkleError(`amount out of i128 range: ${amount}`);
-    }
-    const hi = BigInt.asIntN(64, amount >> 64n);
-    const lo = amount & 0xffffffffffffffffn;
-    return sc_val/* ScVal */.wq.scvI128(new int128_parts/* Int128Parts */.p({ hi: xdr/* Int64 */.CGN(hi), lo: xdr/* Uint64 */.Rf3(lo) }));
-}
-/** ScVal encoding of an ed25519 address, byte-identical to soroban-sdk's `Address.to_xdr()`. */
-function addressScVal(stellarPubkey) {
-    if (!strkey/* StrKey */.L8.isValidEd25519PublicKey(stellarPubkey)) {
-        throw new MerkleError(`invalid stellar public key: '${stellarPubkey}'`);
-    }
-    const pkBytes = strkey/* StrKey */.L8.decodeEd25519PublicKey(stellarPubkey);
-    const publicKey = public_key/* PublicKey */.J.publicKeyTypeEd25519(pkBytes);
-    const scAddress = sc_address/* ScAddress */.lu.scAddressTypeAccount(publicKey);
-    return sc_val/* ScVal */.wq.scvAddress(scAddress);
-}
-/** The 64-byte pre-image (Address XDR || i128 XDR) hashed into a leaf. */
-function leafPayload(stellarPubkey, amount) {
-    return Buffer.concat([addressScVal(stellarPubkey).toXDR(), scvI128(amount).toXDR()]);
-}
-/** sha256 of the leaf pre-image — the value compared against splitstream-core's `merkle::leaf_hash`. */
-function leafHash(stellarPubkey, amount) {
-    return (0,external_node_crypto_.createHash)('sha256').update(leafPayload(stellarPubkey, amount)).digest();
-}
-function hashSortedPair(a, b) {
-    const [lo, hi] = Buffer.compare(a, b) <= 0 ? [a, b] : [b, a];
-    return (0,external_node_crypto_.createHash)('sha256').update(Buffer.concat([lo, hi])).digest();
-}
-/**
- * Builds the sorted-pair Merkle tree over the payout leaves.
- *
- * Leaf order is deterministic: ascending stellar pubkey bytes. The manifest
- * entries may be in any order; the tree pins the order itself, so the root is
- * reproducible from the manifest alone.
- */
-function buildMerkleRoot(entries) {
-    if (entries.length === 0) {
-        throw new MerkleError('cannot build a Merkle tree from zero leaves');
-    }
-    const sorted = [...entries].sort((a, b) => {
-        const aKey = Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(a.stellar));
-        const bKey = Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(b.stellar));
-        return Buffer.compare(aKey, bKey);
-    });
-    let level = sorted.map((entry) => leafHash(entry.stellar, entry.amount));
-    const levels = [level];
-    while (level.length > 1) {
-        const next = [];
-        for (let i = 0; i < level.length; i += 2) {
-            const left = level[i];
-            const right = level[i + 1];
-            next.push(right === undefined ? left : hashSortedPair(left, right));
-        }
-        level = next;
-        levels.push(level);
-    }
-    return { root: level[0], leaves: levels[0], levels };
 }
 
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/numbers/index.js
@@ -104912,7 +105054,7 @@ async function main() {
     info(`issues counted: ${[...countsByGithub.entries()].map(([g, c]) => `${g}=${c}`).join(', ') || '(none)'}`);
     // --- payouts + manifest + merkle ---
     const payouts = computePayouts(countsByGithub, registry, poolAmount);
-    const merkle = buildMerkleRoot(payouts.entries.map((entry) => ({ stellar: entry.stellar, amount: BigInt(entry.amount) })));
+    const merkle = merkle_buildMerkleRoot(payouts.entries.map((entry) => ({ stellar: entry.stellar, amount: BigInt(entry.amount) })));
     const merkleRootHex = merkle.root.toString('hex');
     const manifest = buildManifest({
         cycleId,

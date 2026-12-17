@@ -46,7 +46,9 @@ One workflow run closes one cycle. Everything below happens inside
    [Manifest reference](./manifest-reference.md#merkle-leaf-format).
 7. **Write the manifest**. `manifests/cycle-<id>.json` (`cycle-<id>.dry-run.json`
    in a dry run) is written **before** any relay, so the on-chain root is always
-   reproducible from a file in git history.
+   reproducible from a file in git history. New manifests include
+   `"version": 1`; run `npm run verify:manifest` to validate the format version
+   and re-derive the stored Merkle root.
 8. **Relay**. Unless `dry_run`, `relayCycleRoot()` (`src/relay.ts`) builds and
    signs `post_cycle_root(cycle_id, root, total_amount)`, submits it via Soroban
    RPC, polls until the transaction lands, and fails the run if it does not.
