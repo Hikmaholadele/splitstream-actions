@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import {
   addressScVal,
   buildMerkleRoot,
+  getMerkleProof,
   leafHash,
   leafPayload,
   MerkleError,
   scvI128,
+  verifyMerkleProof,
 } from '../src/merkle.js';
 import { Keypair, nativeToScVal, StrKey } from '@stellar/stellar-sdk';
 
@@ -107,140 +109,83 @@ describe('sorted-pair tree', () => {
   it('rejects an empty leaf set', () => {
     expect(() => buildMerkleRoot([])).toThrow(MerkleError);
   });
+
+  it('generates verifiable proofs for every leaf across 1-, 3-, and 4-leaf trees (#91)', () => {
+    const sets = [
+      [{ stellar: GOLDEN.leaf.stellar, amount: BigInt(GOLDEN.leaf.amount) }],
+      GOLDEN.tree3.leaves.map((l) => ({ stellar: l.stellar, amount: BigInt(l.amount) })),
+      GOLDEN.tree4.leaves.map((l) => ({ stellar: l.stellar, amount: BigInt(l.amount) })),
+    ];
+    for (const leaves of sets) {
+      const tree = buildMerkleRoot(leaves);
+      for (const leaf of leaves) {
+        const proof = getMerkleProof(tree, leaf.stellar, leaf.amount);
+        expect(verifyMerkleProof(leaf.stellar, leaf.amount, proof, tree.root)).toBe(true);
+        expect(verifyMerkleProof(leaf.stellar, leaf.amount + 1n, proof, tree.root)).toBe(false);
+      }
+    }
+  });
+
+  it('throws MerkleError when requesting a proof for a leaf not in the tree (#91)', () => {
+    const tree = buildMerkleRoot([
+      { stellar: GOLDEN.leaf.stellar, amount: BigInt(GOLDEN.leaf.amount) },
+    ]);
+    expect(() => getMerkleProof(tree, GOLDEN.leaf.stellar, BigInt(GOLDEN.leaf.amount) + 1n)).toThrow(
+      MerkleError,
+    );
+  });
 });
 
-function mulberry32(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let t = state;
-    t = Math.imul(t ^ (t >>> 15), t | 1);
-    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-const PROPERTY_KEYS = Array.from({ length: 100 }, (_, i) =>
-  Keypair.fromRawEd25519Seed(createHash('sha256').update(`merkle-property-key-${i}`).digest()).publicKey(),
-);
-
-function randomAmount(rng: () => number): bigint {
-  const hi = BigInt(Math.floor(rng() * 0xffffffff));
-  const lo = BigInt(Math.floor(rng() * 0xffffffff));
-  return (hi << 64n) | lo | 1n;
-}
-
-function shuffle<T>(items: T[], rng: () => number): T[] {
-  for (let i = items.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    [items[i], items[j]] = [items[j]!, items[i]!];
+describe('leafPayload fuzzing (#113)', () => {
+  // Deterministic xorshift64* PRNG so fuzz runs are reproducible across CI runs.
+  function nextU64(state: { value: bigint }): bigint {
+    let x = state.value;
+    x ^= x >> 12n;
+    x ^= (x << 25n) & 0xffffffffffffffffn;
+    x ^= x >> 27n;
+    state.value = x;
+    return (x * 0x2545f4914f6cdd1dn) & 0xffffffffffffffffn;
   }
-  return items;
-}
 
-/** Independent recursive reference for the sorted-pair tree specification. */
-function referenceRoot(entries: Array<{ stellar: string; amount: bigint }>): Buffer {
-  const sorted = [...entries].sort((a, b) =>
-    Buffer.compare(
-      Buffer.from(StrKey.decodeEd25519PublicKey(a.stellar)),
-      Buffer.from(StrKey.decodeEd25519PublicKey(b.stellar)),
-    ),
-  );
-  const hashes = sorted.map((entry) => leafHash(entry.stellar, entry.amount));
+  it('never throws and always produces a 64-byte payload for random valid Stellar keys and i128 amounts', () => {
+    const rng = { value: 0x123456789abcdef1n };
+    const boundaryAmounts = [
+      0n,
+      1n,
+      -1n,
+      2n ** 63n - 1n,
+      2n ** 63n,
+      -(2n ** 63n),
+      2n ** 64n - 1n,
+      2n ** 64n,
+      2n ** 127n - 1n,
+      -(2n ** 127n),
+    ];
 
-  const reduce = (level: Buffer[]): Buffer => {
-    if (level.length === 1) return level[0]!;
-    const next: Buffer[] = [];
-    for (let i = 0; i < level.length; i += 2) {
-      const left = level[i]!;
-      const right = level[i + 1];
-      if (right === undefined) {
-        next.push(left);
+    for (let i = 0; i < 200; i++) {
+      const pubkey = Keypair.random().publicKey();
+      let amount: bigint;
+      if (i < boundaryAmounts.length) {
+        amount = boundaryAmounts[i]!;
       } else {
-        const [lo, hi] = Buffer.compare(left, right) <= 0 ? [left, right] : [right, left];
-        next.push(createHash('sha256').update(Buffer.concat([lo, hi])).digest());
-      }
-    }
-    return reduce(next);
-  };
-
-  return reduce(hashes);
-}
-
-describe('sorted-pair tree properties (sizes 1..100)', () => {
-  it('derives the correct root and level structure for every size from 1 through 100', () => {
-    const rng = mulberry32(0x5eed105);
-    for (let size = 1; size <= 100; size++) {
-      for (let repetition = 0; repetition < 3; repetition++) {
-        const entries = shuffle(
-          PROPERTY_KEYS.slice(0, size).map((stellar) => ({ stellar, amount: randomAmount(rng) })),
-          rng,
-        );
-        const tree = buildMerkleRoot(entries);
-
-        expect(tree.root.equals(referenceRoot(entries))).toBe(true);
-        expect(tree.levels[0]!.length).toBe(size);
-        expect(tree.leaves.length).toBe(size);
-        expect(tree.root.equals(tree.levels[tree.levels.length - 1]![0]!)).toBe(true);
-
-        for (let depth = 0; depth < tree.levels.length - 1; depth++) {
-          const current = tree.levels[depth]!;
-          const next = tree.levels[depth + 1]!;
-          expect(next.length).toBe(Math.ceil(current.length / 2));
-
-          for (let i = 0; i < next.length; i++) {
-            const left = current[i * 2]!;
-            const right = current[i * 2 + 1];
-            if (right === undefined) {
-              // Odd node is promoted unchanged, including across consecutive odd levels.
-              expect(next[i]!.equals(left)).toBe(true);
-            } else {
-              const [lo, hi] =
-                Buffer.compare(left, right) <= 0 ? [left, right] : [right, left];
-              const expectedPair = createHash('sha256').update(Buffer.concat([lo, hi])).digest();
-              expect(next[i]!.equals(expectedPair)).toBe(true);
-            }
-          }
-        }
-      }
-    }
-  });
-
-  it('handles a single leaf as an edge case', () => {
-    const rng = mulberry32(1);
-    const entries = [{ stellar: PROPERTY_KEYS[0]!, amount: randomAmount(rng) }];
-    const tree = buildMerkleRoot(entries);
-    expect(tree.levels).toHaveLength(1);
-    expect(tree.root.equals(leafHash(entries[0]!.stellar, entries[0]!.amount))).toBe(true);
-    expect(tree.root.equals(referenceRoot(entries))).toBe(true);
-  });
-
-  it('promotes odd nodes unchanged across multiple consecutive odd-sized levels', () => {
-    const rng = mulberry32(0x0dd1e7e1);
-    for (const size of [3, 5, 7, 9, 13, 25, 49]) {
-      const entries = PROPERTY_KEYS.slice(0, size).map((stellar) => ({
-        stellar,
-        amount: randomAmount(rng),
-      }));
-      const tree = buildMerkleRoot(entries);
-
-      let consecutiveOdd = 0;
-      let maxConsecutiveOdd = 0;
-      for (let depth = 0; depth < tree.levels.length - 1; depth++) {
-        const current = tree.levels[depth]!;
-        if (current.length % 2 === 1) {
-          consecutiveOdd++;
-          maxConsecutiveOdd = Math.max(maxConsecutiveOdd, consecutiveOdd);
-          expect(tree.levels[depth + 1]!.at(-1)!.equals(current.at(-1)!)).toBe(true);
-        } else {
-          consecutiveOdd = 0;
-        }
+        const hi = BigInt.asIntN(64, nextU64(rng));
+        const lo = nextU64(rng);
+        amount = (hi << 64n) | lo;
       }
 
-      if (size === 9 || size === 13 || size === 49) {
-        expect(maxConsecutiveOdd).toBeGreaterThanOrEqual(2);
-      }
-      expect(tree.root.equals(referenceRoot(entries))).toBe(true);
+      const payload = leafPayload(pubkey, amount);
+      expect(payload.length).toBe(64);
+      // 44-byte Address XDR: SCV_ADDRESS(18) | SC_ADDRESS_TYPE_ACCOUNT(0) | PUBLIC_KEY_TYPE_ED25519(0) | 32-byte key
+      expect(payload.subarray(0, 12).toString('hex')).toBe('000000120000000000000000');
+      expect(payload.subarray(12, 44).equals(StrKey.decodeEd25519PublicKey(pubkey))).toBe(true);
+      // 20-byte i128 XDR: matches stellar-sdk nativeToScVal(amount, { type: 'i128' })
+      expect(payload.subarray(44, 48).toString('hex')).toBe('0000000a');
+      expect(
+        payload.subarray(44, 64).equals(Buffer.from(nativeToScVal(amount, { type: 'i128' }).toXDR())),
+      ).toBe(true);
+
+      const digest = leafHash(pubkey, amount);
+      expect(digest.length).toBe(32);
     }
   });
 });

@@ -96,20 +96,39 @@ export async function findMergedPullRequests(
   }
 
   for (const { owner, name: repo } of repos) {
-    let results: Array<{
+    // GitHub's list endpoint cannot filter by merged_at, so narrow the crawl
+    // by ordering: sort by updated_at descending and stop paging once a whole
+    // page was last updated before the window. That is safe because merging
+    // updates a PR, so merged_at <= updated_at — a PR merged inside the
+    // window cannot appear on a page where every updated_at predates it. The
+    // exact merged_at >= since filter below still decides inclusion.
+    const results: Array<{
       number: number;
       title: string;
       body: string | null;
       merged_at: string | null;
+      updated_at: string;
       user: { login: string } | null;
-    }>;
+    }> = [];
     try {
-      results = await octokit.paginate(octokit.rest.pulls.list, {
-        owner,
-        repo,
-        state: 'closed',
-        per_page: 100,
-      });
+      for (let page = 1; ; page++) {
+        const { data } = await octokit.rest.pulls.list({
+          owner,
+          repo,
+          state: 'closed',
+          sort: 'updated',
+          direction: 'desc',
+          per_page: 100,
+          page,
+        });
+        results.push(...data);
+        if (data.length < 100) break;
+        const pagePredatesWindow = data.every((pr) => {
+          const updatedMs = Date.parse(pr.updated_at);
+          return !Number.isNaN(updatedMs) && updatedMs < sinceMs;
+        });
+        if (pagePredatesWindow) break;
+      }
     } catch (err) {
       throw new IngestError(
         `failed to list closed PRs for ${owner}/${repo}: ${describeError(err)}`,
@@ -144,6 +163,8 @@ export async function findMergedPullRequests(
     }
   }
 
+  // Deterministic order regardless of API paging order: oldest merge first.
+  prs.sort((a, b) => Date.parse(a.mergedAt) - Date.parse(b.mergedAt) || a.number - b.number);
   return { prs, warnings };
 }
 

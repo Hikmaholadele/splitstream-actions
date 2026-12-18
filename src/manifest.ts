@@ -2,6 +2,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildMerkleRoot, MerkleError } from './merkle.js';
 import { describeError, findContributor, type SplitstreamConfig } from './registry.js';
+import { getMerkleProof, type MerkleTree } from './merkle.js';
 
 /**
  * Issue-count -> payout computation. The formula is FROZEN (shared contract
@@ -32,6 +33,8 @@ export interface PayoutEntry {
   issuesClosed: number;
   /** Stroops as a decimal string. */
   amount: string;
+  /** Bottom-up hex-encoded 32-byte Merkle proof siblings for direct claims. */
+  proof?: string[];
 }
 
 export interface PayoutResult {
@@ -372,15 +375,27 @@ export function buildManifest(opts: {
   entries: PayoutEntry[];
   dustRemainder: string;
   merkleRoot: string;
+  /** When supplied, attaches per-contributor hex Merkle proof siblings to every entry. */
+  merkle?: MerkleTree;
   generatedAt?: string;
 }): DistributionManifest {
+  const entries =
+    opts.merkle === undefined
+      ? opts.entries
+      : opts.entries.map((entry) => ({
+          ...entry,
+          proof: getMerkleProof(opts.merkle!, entry.stellar, BigInt(entry.amount)).map((sibling) =>
+            sibling.toString('hex'),
+          ),
+        }));
+
   return {
     version: MANIFEST_FORMAT_VERSION,
     cycleId: opts.cycleId,
     generatedAt: opts.generatedAt ?? new Date().toISOString(),
     poolAmount: opts.poolAmount,
     totalIssuesClosed: opts.totalIssuesClosed,
-    entries: opts.entries,
+    entries,
     dustRemainder: opts.dustRemainder,
     merkleRoot: opts.merkleRoot,
   };
